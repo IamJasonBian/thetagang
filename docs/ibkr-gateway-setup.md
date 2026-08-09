@@ -80,12 +80,82 @@ Everything else keeps the repo defaults: incoming API connections are accepted,
 | `--no-dry-run` | Skip the mandatory dry run (not recommended). |
 | `--yes` | Skip the live confirmation prompt (for CI/automation). |
 
+## Networking
+
+The key thing to understand: **everything runs inside one container, and the
+bot talks to the gateway over loopback.** No ports need to be published for the
+bot to trade.
+
+```
+                       Docker container
+  ┌───────────────────────────────────────────────────────────┐
+  │                                                             │
+  │   thetagang (Python / ib_async)                            │
+  │        │                                                    │
+  │        │ 1. IBC(1045, ...) launches the gateway            │
+  │        ▼                                                    │
+  │   IBC ──► IB Gateway (Java/Swing GUI) ──► Xvfb :1          │
+  │            │      (headless virtual display; IBC clicks     │
+  │            │       the login/config dialogs for you)        │
+  │            │                                                 │
+  │            │ 2. gateway listens on the API socket           │
+  │            ▼                                                 │
+  │        127.0.0.1:7497  ◄── 3. Watchdog connects ib_async ──┐│
+  │            │                   here (clientId=1)            ││
+  │            │                                                ││
+  └────────────┼────────────────────────────────────────────────┘
+               │ 4. gateway dials OUT to IBKR (TLS)
+               ▼
+        Interactive Brokers servers
+```
+
+**The four moving parts:**
+
+1. **`thetagang` starts the gateway itself.** In `thetagang/thetagang.py`,
+   `IBC(1045, ...)` (from `[runtime.ibc]`) spawns the IB Gateway process and
+   `Watchdog(ibc, ib, ...)` supervises it — restarting it if it dies. You are
+   not connecting to a gateway someone else started; the bot is the parent.
+2. **The gateway is a GUI app with no screen.** IB Gateway is a Java/Swing
+   application, so the container runs `Xvfb :1` (see `entrypoint.bash`) to give
+   it a virtual display. IBC automates the login and dialog-clicking that a
+   human would otherwise do — including `AcceptIncomingConnectionAction=accept`,
+   which auto-approves the API connection so no one has to click a popup.
+3. **Bot ↔ gateway is loopback.** The gateway listens on the API socket and
+   `Watchdog` connects the `ib_async` client to `[runtime.watchdog] host:port`
+   (`127.0.0.1:7497`). Both endpoints live in the same container, so this
+   traffic never leaves it — it works under Docker's default bridge networking
+   with **no `-p` port publishing required**.
+4. **Gateway → IBKR is the only outbound link.** The gateway itself opens a TLS
+   connection out to Interactive Brokers' servers (`jts.ini` sets
+   `UseSSL=true`). This is ordinary outbound traffic; bridge NAT handles it.
+
+### The one port invariant
+
+Two settings must name the **same** port, or the bot can't reach the gateway:
+
+| Setting | File | Role |
+| --- | --- | --- |
+| `OverrideTwsApiPort=7497` | `config.ini` (IBC) | port the gateway **listens** on |
+| `[runtime.watchdog] port = 7497` | `thetagang.toml` | port the bot **dials** |
+
+Because IBC's `OverrideTwsApiPort` pins the listening port, you use `7497` for
+both paper and live — you don't have to juggle IBKR's default port scheme
+(4001/4002 for Gateway, 7496/7497 for TWS). `clientId=1` identifies this API
+session; if you run multiple bots against one gateway, each needs a distinct
+`clientId`.
+
 ## Platform notes
 
-- **Linux:** `--net host` lets the container reach the gateway on `127.0.0.1`
-  (the script's default).
-- **macOS/Windows:** `--net host` is unsupported. Use `-p 7497:7497` and set
-  `[runtime.watchdog] host = "host.docker.internal"` in `run/thetagang.toml`.
+The bot ↔ gateway loopback above is all you strictly need. The `docker run`
+flags differ by platform only for outbound access and (optionally) exposing the
+API port to your host for inspection:
+
+- **Linux:** `--net host` shares the host's network stack — the simplest option,
+  and `127.0.0.1:7497` resolves the same inside and outside the container.
+- **macOS/Windows:** `--net host` is unsupported (containers run inside a Linux
+  VM). Use `-p 7497:7497` to publish the API port, and if you point the bot at
+  the endpoint through the host, set `[runtime.watchdog] host =
+  "host.docker.internal"` in `run/thetagang.toml`.
 
 ## Already run your own gateway?
 
