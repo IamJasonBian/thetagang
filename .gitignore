@@ -5,6 +5,9 @@ tws-installer.sh
 # local configuration
 thetagang.local.toml
 
+# rendered gateway run directory (contains credentials)
+/run/
+
 # Ignore tws installer dir
 tws/
 
